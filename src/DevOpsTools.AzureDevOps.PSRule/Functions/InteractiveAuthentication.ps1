@@ -1,6 +1,6 @@
 # Private Microsoft Entra token acquisition for Connect-AzDevOps -Interactive.
 function Get-AzDevOpsInteractiveToken {
-    param ([string]$AuthProvider, [string]$TenantId, [switch]$AllowLogin)
+    param ([string]$AuthProvider, [string]$TenantId, [switch]$AllowLogin, [switch]$UseDeviceAuthentication)
 
     if ($AuthProvider -eq 'AzurePowerShell' -and -not (Get-Module Az.Accounts)) {
         try { Import-Module Az.Accounts -ErrorAction Stop }
@@ -13,7 +13,7 @@ function Get-AzDevOpsInteractiveToken {
             Set-AzDevOpsCollectionStatus -Status Failed -ReasonCode AuthenticationRequired
             throw 'Your Azure session needs sign-in. Run Connect-AzDevOps -Interactive again.'
         }
-        Invoke-AzDevOpsInteractiveLogin -AuthProvider $AuthProvider -TenantId $TenantId
+        Invoke-AzDevOpsInteractiveLogin -AuthProvider $AuthProvider -TenantId $TenantId -UseDeviceAuthentication:$UseDeviceAuthentication
         $sessionToken = Request-AzDevOpsInteractiveToken -AuthProvider $AuthProvider -TenantId $TenantId
         if ($null -eq $sessionToken) { throw "$AuthProvider still requires sign-in for Azure DevOps. Verify the Microsoft Entra account and tenant." }
     }
@@ -59,7 +59,9 @@ function Request-AzDevOpsInteractiveToken {
             $accountTenant = [string]$response.TenantId
         }
         catch {
-            if (Test-AzDevOpsInteractiveLoginRequired -Details $_.Exception.ToString()) { return }
+            $details = $_.Exception.ToString()
+            Assert-AzDevOpsAzurePowerShellAccessPolicy -Details $details
+            if (Test-AzDevOpsInteractiveLoginRequired -Details $details) { return }
             throw 'Azure PowerShell could not obtain an Azure DevOps token. Verify the account and tenant, then retry.'
         }
     }
@@ -75,7 +77,7 @@ function Request-AzDevOpsInteractiveToken {
 }
 
 function Invoke-AzDevOpsInteractiveLogin {
-    param ([string]$AuthProvider, [string]$TenantId)
+    param ([string]$AuthProvider, [string]$TenantId, [switch]$UseDeviceAuthentication)
 
     $cancelled = 'user[ _-]*cancel[l]?ed|cancel[l]?ed by (?:the )?user|keyboardinterrupt|operationcancel[l]?edexception'
     if ($AuthProvider -eq 'AzureCli') {
@@ -88,11 +90,28 @@ function Invoke-AzDevOpsInteractiveLogin {
     else {
         $parameters = @{ SkipContextPopulation = $true; Scope = 'Process'; ErrorAction = 'Stop' }
         if ($TenantId) { $parameters.Tenant = $TenantId }
+        $headlessLinux = $IsLinux -and -not $env:DISPLAY -and -not $env:WAYLAND_DISPLAY
+        if ($UseDeviceAuthentication -or $headlessLinux) { $parameters.UseDeviceAuthentication = $true }
         try { Connect-AzAccount @parameters | Out-Null }
         catch {
-            if ($_.Exception.ToString() -match $cancelled) { throw 'Azure PowerShell sign-in was canceled.' }
-            throw 'Azure PowerShell sign-in failed. Verify the account and tenant, then retry.'
+            $details = $_.Exception.ToString()
+            Assert-AzDevOpsAzurePowerShellAccessPolicy -Details $details
+            if ($details -match "$cancelled|authentication_cancel[l]?ed|authorization_declined") {
+                throw 'Azure PowerShell sign-in was canceled.'
+            }
+            if ($parameters.UseDeviceAuthentication) {
+                throw 'Azure PowerShell device-code sign-in failed. Verify the network and that your tenant allows device-code sign-in. Retry and complete sign-in before the code expires.'
+            }
+            throw 'Azure PowerShell sign-in failed. Verify the account and tenant. If a browser cannot open, retry with -UseDeviceAuthentication.'
         }
+    }
+}
+
+function Assert-AzDevOpsAzurePowerShellAccessPolicy {
+    param ([string]$Details)
+
+    if ($Details -match '\bAADSTS(?:5300[0-4]|53009|530036)\b|\bBlockedByConditionalAccess\b') {
+        throw 'Azure PowerShell sign-in was blocked by Microsoft Entra Conditional Access. Ask your tenant administrator which sign-in methods are allowed.'
     }
 }
 
