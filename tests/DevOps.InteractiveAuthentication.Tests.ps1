@@ -52,6 +52,12 @@ Describe 'Connect-AzDevOps interactive authentication' -Tag 'Unit' {
             Should -Invoke Invoke-AzDevOpsInteractiveAzureCli -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly -ParameterFilter { $ShowLoginOutput }
         }
 
+        It 'requires the Azure PowerShell provider for explicit device-code sign-in' {
+            { Connect-AzDevOps -Organization test-org -Interactive -UseDeviceAuthentication } |
+                Should -Throw '*Use -AuthProvider AzurePowerShell with -UseDeviceAuthentication*'
+            Should -Invoke Invoke-AzDevOpsInteractiveAzureCli -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly
+        }
+
         It 'signs in once when needed and retries token acquisition with the requested tenant' {
             $script:testAzureCliSignedIn = $false
             Connect-AzDevOps -Organization test-org -Interactive -TenantId b68f483a-cf22-4691-ade9-09ba4a7ad96c
@@ -132,7 +138,7 @@ Describe 'Connect-AzDevOps interactive authentication' -Tag 'Unit' {
                 }
                 function Connect-AzAccount {
                     [CmdletBinding()]
-                    param ([string]$Tenant, [switch]$SkipContextPopulation, [string]$Scope)
+                    param ([string]$Tenant, [switch]$SkipContextPopulation, [string]$Scope, [switch]$UseDeviceAuthentication)
                     throw 'Expected a Pester mock.'
                 }
             }
@@ -140,6 +146,9 @@ Describe 'Connect-AzDevOps interactive authentication' -Tag 'Unit' {
         }
 
         BeforeEach {
+            $savedDisplay = $env:DISPLAY
+            $savedWaylandDisplay = $env:WAYLAND_DISPLAY
+            $env:DISPLAY = ':99'
             $script:testAzurePowerShellSignedIn = $true
             Mock Get-AzAccessToken -ModuleName DevOpsTools.AzureDevOps.PSRule {
                 if (-not $script:testAzurePowerShellSignedIn) { throw 'Please run Connect-AzAccount to login.' }
@@ -150,10 +159,11 @@ Describe 'Connect-AzDevOps interactive authentication' -Tag 'Unit' {
                 }
             }
             Mock Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule { $script:testAzurePowerShellSignedIn = $true }
+            Mock Invoke-AzDevOpsInteractiveAzureCli -ModuleName DevOpsTools.AzureDevOps.PSRule { throw 'Unexpected provider fallback.' }
         }
 
         It 'uses the existing Az.Accounts context and handles its SecureString token' {
-            Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell
+            Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell -UseDeviceAuthentication
             InModuleScope DevOpsTools.AzureDevOps.PSRule {
                 $script:connection.GetHeader().Authorization | Should -Be 'Bearer az.accounts.token'
             }
@@ -163,16 +173,67 @@ Describe 'Connect-AzDevOps interactive authentication' -Tag 'Unit' {
             Should -Invoke Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly
         }
 
-        It 'opens Az.Accounts sign-in when its existing context cannot get a token' {
+        It 'opens browser sign-in when a display is available and no device code is requested' {
             $script:testAzurePowerShellSignedIn = $false
-            Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell -TenantId b68f483a-cf22-4691-ade9-09ba4a7ad96c
+            Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell
 
             Should -Invoke Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 1 -Exactly -ParameterFilter {
-                $Scope -eq 'Process' -and $SkipContextPopulation -and $Tenant -eq 'b68f483a-cf22-4691-ade9-09ba4a7ad96c'
+                -not $UseDeviceAuthentication
+            }
+        }
+
+        It 'passes an explicit device-code request and tenant to Az.Accounts and retries token acquisition' {
+            $script:testAzurePowerShellSignedIn = $false
+            Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell -UseDeviceAuthentication -TenantId b68f483a-cf22-4691-ade9-09ba4a7ad96c
+
+            Should -Invoke Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 1 -Exactly -ParameterFilter {
+                $UseDeviceAuthentication -and $Scope -eq 'Process' -and $SkipContextPopulation -and $Tenant -eq 'b68f483a-cf22-4691-ade9-09ba4a7ad96c'
             }
             Should -Invoke Get-AzAccessToken -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 2 -Exactly -ParameterFilter {
                 $TenantId -eq 'b68f483a-cf22-4691-ade9-09ba4a7ad96c'
             }
+        }
+
+        It 'uses device-code sign-in automatically on Linux without a graphical display' -Skip:(-not $IsLinux) {
+            $env:DISPLAY = $null
+            $env:WAYLAND_DISPLAY = $null
+            $script:testAzurePowerShellSignedIn = $false
+
+            Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell
+
+            Should -Invoke Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 1 -Exactly -ParameterFilter { $UseDeviceAuthentication }
+        }
+
+        It 'reports <Diagnostic> during sign-in without retrying or falling back' -TestCases @(
+            @{ Diagnostic = 'authorization_declined'; ExpectedError = '*sign-in was canceled*' }
+            @{ Diagnostic = 'AADSTS53003: Access blocked'; ExpectedError = '*blocked by Microsoft Entra Conditional Access*' }
+        ) {
+            param($Diagnostic, $ExpectedError)
+
+            $script:testAzurePowerShellSignedIn = $false
+            $script:testAzurePowerShellLoginError = $Diagnostic
+            Mock Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule { throw $script:testAzurePowerShellLoginError }
+
+            { Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell -UseDeviceAuthentication } |
+                Should -Throw $ExpectedError
+            Should -Invoke Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 1 -Exactly
+            Should -Invoke Get-AzAccessToken -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 1 -Exactly
+            Should -Invoke Invoke-AzDevOpsInteractiveAzureCli -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly
+            Should -Invoke Invoke-RestMethod -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly
+        }
+
+        It 'reports a Conditional Access block during token acquisition without opening sign-in' {
+            Mock Get-AzAccessToken -ModuleName DevOpsTools.AzureDevOps.PSRule { throw 'MsalUiRequiredException: AADSTS530036: Access blocked' }
+
+            { Connect-AzDevOps -Organization test-org -Interactive -AuthProvider AzurePowerShell -UseDeviceAuthentication } |
+                Should -Throw '*blocked by Microsoft Entra Conditional Access*'
+            Should -Invoke Connect-AzAccount -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly
+            Should -Invoke Invoke-AzDevOpsInteractiveAzureCli -ModuleName DevOpsTools.AzureDevOps.PSRule -Times 0 -Exactly
+        }
+
+        AfterEach {
+            $env:DISPLAY = $savedDisplay
+            $env:WAYLAND_DISPLAY = $savedWaylandDisplay
         }
 
         AfterAll { Remove-Module -ModuleInfo $azAccountsStub -ErrorAction SilentlyContinue }

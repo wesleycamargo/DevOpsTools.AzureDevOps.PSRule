@@ -204,7 +204,16 @@ Connect-AzDevOps -Organization MyOrg -Interactive
 
 # Use Azure PowerShell (requires Az.Accounts)
 Connect-AzDevOps -Organization MyOrg -Interactive -AuthProvider AzurePowerShell
+
+# Use device-code sign-in in a devcontainer or remote shell
+Connect-AzDevOps -Organization MyOrg -Interactive -AuthProvider AzurePowerShell -UseDeviceAuthentication
 ```
+
+If sign-in is required, device-code authentication prints a URL and code in the
+terminal. Open the URL in your host browser, enter the code, and finish signing
+in. On Linux, Azure PowerShell uses this flow automatically when neither `DISPLAY`
+nor `WAYLAND_DISPLAY` is set. Your tenant's Conditional Access policy must allow
+device-code sign-in.
 
 Specify `-TenantId` when targeting a particular Microsoft Entra tenant. The
 module renews the token through the same provider as needed. If the session

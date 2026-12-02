@@ -38,6 +38,9 @@
     .PARAMETER AuthProvider
         The provider used with Interactive authentication: AzureCli (default) or AzurePowerShell (Az.Accounts).
 
+    .PARAMETER UseDeviceAuthentication
+        With AzurePowerShell, display a device code for sign-in if an existing session cannot supply a token. Linux sessions without a graphical display also use this flow by default.
+
     .EXAMPLE
         Connect-AzDevOps -Organization "MyOrg" -PAT "abc123"
         Connects to the "MyOrg" organization using a Personal Access Token.
@@ -61,6 +64,10 @@
     .EXAMPLE
         Connect-AzDevOps -Organization "MyOrg" -Interactive -AuthProvider AzurePowerShell
         Uses the Azure PowerShell session, signing in if required.
+
+    .EXAMPLE
+        Connect-AzDevOps -Organization "MyOrg" -Interactive -AuthProvider AzurePowerShell -UseDeviceAuthentication
+        Uses the Azure PowerShell session or displays instructions to sign in using a browser on another device.
 
     .NOTES
         - The Bearer token must have appropriate permissions for Azure DevOps APIs (e.g., read access to projects and settings).
@@ -126,15 +133,22 @@
         [Parameter(ParameterSetName = 'Interactive')]
         [ValidateSet('AzureCli', 'AzurePowerShell')]
         [string]
-        $AuthProvider = 'AzureCli'
+        $AuthProvider = 'AzureCli',
+
+        [Parameter(ParameterSetName = 'Interactive')]
+        [switch]
+        $UseDeviceAuthentication
     )
 
     if ($PSCmdlet.ParameterSetName -eq 'Interactive') {
         if (-not $Interactive) { throw 'Use -Interactive to enable interactive authentication.' }
+        if ($UseDeviceAuthentication -and $AuthProvider -ne 'AzurePowerShell') {
+            throw 'Use -AuthProvider AzurePowerShell with -UseDeviceAuthentication.'
+        }
         if ($TenantId -and $TenantId -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
             throw 'Specify the Microsoft Entra tenant as a tenant ID or domain name.'
         }
-        $sessionToken = Get-AzDevOpsInteractiveToken -AuthProvider $AuthProvider -TenantId $TenantId -AllowLogin
+        $sessionToken = Get-AzDevOpsInteractiveToken -AuthProvider $AuthProvider -TenantId $TenantId -AllowLogin -UseDeviceAuthentication:$UseDeviceAuthentication
     }
 
     try {
